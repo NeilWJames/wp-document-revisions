@@ -201,6 +201,7 @@ class WP_Document_Revisions {
 		add_action( 'init', array( $this, 'register_ct' ), 2000 ); // note: low priority to allow for edit flow/publishpress support.
 		add_action( 'admin_init', array( $this, 'initialize_workflow_states' ) );
 		add_filter( 'pre_insert_term', array( $this, 'restrict_workflow_state_insert' ), 10, 2 );
+		add_filter( 'map_meta_cap', array( $this, 'map_document_attachment_caps' ), 10, 4 );
 
 		// Abilities API (WP 6.9+).
 		add_action( 'wp_abilities_api_categories_init', array( $this, 'register_ability_category' ) );
@@ -236,6 +237,7 @@ class WP_Document_Revisions {
 		if ( '' !== apply_filters( 'document_stop_file_access_pattern', '' ) ) {
 			add_action( 'generate_rewrite_rules', array( $this, 'generate_rewrite_rules' ) );
 			add_filter( 'mod_rewrite_rules', array( $this, 'mod_rewrite_rules' ) );
+			add_action( 'admin_init', array( $this, 'refresh_access_rule' ) );
 		}
 		add_filter( 'rewrite_rules_array', array( $this, 'revision_rewrite' ) );
 		add_filter( 'transient_rewrite_rules', array( $this, 'revision_rewrite' ) );
@@ -361,11 +363,55 @@ class WP_Document_Revisions {
 			$user->get_role_caps();
 		}
 		flush_rewrite_rules();
-		update_option( 'wpdr_db_version', '1.0' );
+		update_option( 'wpdr_db_version', '1.1' );
 		if ( ! current_user_can( 'edit_documents' ) ) {
 			// Unfortunately we cannot create a message directly out of the activation process, so create transient data.
 			set_transient( 'wpdr_activation_issue', get_current_user_id() );
 		}
+	}
+
+	/**
+	 * Rewrites .htaccess once on sites that opted in to blocking direct file access.
+	 *
+	 * Before 5.8.6 the rule started with a slash, so it never matched in .htaccess and files
+	 * stayed reachable. The fixed rule only reaches .htaccess when the rules are flushed in
+	 * admin, where WordPress can write the file.
+	 *
+	 * @since 5.8.6
+	 * @return void
+	 */
+	public function refresh_access_rule(): void {
+		if ( version_compare( (string) get_option( 'wpdr_db_version', '1.0' ), '1.1', '>=' ) ) {
+			return;
+		}
+		flush_rewrite_rules();
+		update_option( 'wpdr_db_version', '1.1' );
+	}
+
+	/**
+	 * Requires the matching document capability to edit or delete a document's attachment.
+	 *
+	 * WordPress checks an attachment's own author and the generic post capabilities, so without
+	 * this a user who may not touch a document could still edit its file through the Media
+	 * endpoints, e.g. unparent it so its details are no longer hidden.
+	 *
+	 * @since 5.8.6
+	 *
+	 * @param string[] $caps    Primitive capabilities required.
+	 * @param string   $cap     Capability being checked.
+	 * @param int      $user_id User ID.
+	 * @param mixed[]  $args    Arguments; the post ID first.
+	 * @return string[]
+	 */
+	public function map_document_attachment_caps( array $caps, string $cap, int $user_id, array $args ): array {
+		if ( ! in_array( $cap, array( 'edit_post', 'delete_post' ), true ) || empty( $args[0] ) ) {
+			return $caps;
+		}
+		$attachment = get_post( (int) $args[0] );
+		if ( ! $attachment || 'attachment' !== $attachment->post_type || ! $attachment->post_parent || 'document' !== get_post_type( $attachment->post_parent ) ) {
+			return $caps;
+		}
+		return array_values( array_unique( array_merge( $caps, map_meta_cap( $cap, $user_id, $attachment->post_parent ) ) ) );
 	}
 
 	/**
